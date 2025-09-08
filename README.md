@@ -1,7 +1,8 @@
-# DeepFRI
+# DeepFRI with newer onnx models
 Deep functional residue identification
 <img src="figs/pipeline.png">
-
+...and other changes yet to be documented
+Please use the original deepFRI version.
 ## Citing
 ```
 @article {Gligorijevic2019,
