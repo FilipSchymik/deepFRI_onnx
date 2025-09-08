@@ -6,70 +6,53 @@ import gzip
 import secrets
 
 import numpy as np
-import tensorflow as tf
+import onnxruntime as ort
 
 from .utils import load_catalogue, load_FASTA, load_predicted_PDB, seq2onehot
-from .layers import MultiGraphConv, GraphConv, FuncPredictor, SumPooling
-
-
-class GradCAM(object):
-    """
-    GradCAM for protein sequences.
-    [Adjusted for GCNs based on https://arxiv.org/abs/1610.02391]
-    """
-    def __init__(self, model, layer_name="GCNN_concatenate"):
-        self.grad_model = tf.keras.models.Model([model.inputs], [model.get_layer(layer_name).output, model.output])
-
-    def _get_gradients_and_filters(self, inputs, class_idx, use_guided_grads=False):
-        with tf.GradientTape() as tape:
-            conv_outputs, predictions = self.grad_model(inputs)
-            loss = predictions[:, class_idx, 0]
-        grads = tape.gradient(loss, conv_outputs)
-
-        if use_guided_grads:
-            grads = tf.cast(conv_outputs > 0, "float32")*tf.cast(grads > 0, "float32")*grads
-
-        return conv_outputs, grads
-
-    def _compute_cam(self, output, grad):
-        weights = tf.reduce_mean(grad, axis=1)
-        # perform weighted sum
-        cam = tf.reduce_sum(tf.multiply(weights, output), axis=-1).numpy()
-
-        return cam
-
-    def heatmap(self, inputs, class_idx, use_guided_grads=False):
-        output, grad = self._get_gradients_and_filters(inputs, class_idx, use_guided_grads=use_guided_grads)
-        cam = self._compute_cam(output, grad)
-        heatmap = (cam - cam.min())/(cam.max() - cam.min())
-
-        return heatmap.reshape(-1)
 
 
 class Predictor(object):
     """
-    Class for loading trained models and computing GO/EC predictions and class activation maps (CAMs).
+    Class for loading trained ONNX models and computing GO/EC predictions.
     """
-    def __init__(self, model_prefix, gcn=True):
-        self.model_prefix = model_prefix
+    def __init__(self, model_path: str, gcn: bool = True, threads: int = 0):
+        """
+        model_path: path to the .onnx model file
+        gcn:        whether this is a GCN model (expects contact map + sequence)
+        threads:    number of CPU threads for ONNX Runtime
+        """
+        self.model_path = model_path
         self.gcn = gcn
+        self.threads = threads
         self._load_model()
+        self._load_metadata()
 
     def _load_model(self):
-        self.model = tf.keras.models.load_model(self.model_prefix + '.hdf5',
-                                                custom_objects={'MultiGraphConv': MultiGraphConv,
-                                                                'GraphConv': GraphConv,
-                                                                'FuncPredictor': FuncPredictor,
-                                                                'SumPooling': SumPooling})
-        # load parameters
-        with open(self.model_prefix + "_model_params.json") as json_file:
-            metadata = json.load(json_file)
+        # Configure ONNX Runtime session for CPU execution
+        sess_opts = ort.SessionOptions()
+        sess_opts.intra_op_num_threads = self.threads
+        sess_opts.inter_op_num_threads = self.threads
+        self.session = ort.InferenceSession(
+            self.model_path,
+            sess_options=sess_opts,
+            providers=["CPUExecutionProvider"]
+        )
+        # Cache input and output names
+        self.input_names = [inp.name for inp in self.session.get_inputs()]
+        self.output_names = [out.name for out in self.session.get_outputs()]
 
-        self.gonames = np.asarray(metadata['gonames'])
-        self.goterms = np.asarray(metadata['goterms'])
-        self.thresh = 0.1*np.ones(len(self.goterms))
+    def _load_metadata(self):
+        # Load GO term metadata JSON
+        base, _ = os.path.splitext(self.model_path)
+        params_file = f"{base}_model_params.json"
+        with open(params_file, 'r') as jf:
+            md = json.load(jf)
+        self.gonames = np.asarray(md['gonames'])
+        self.goterms = np.asarray(md['goterms'])
+        self.thresh = 0.1 * np.ones(len(self.goterms))
 
     def _load_cmap(self, filename, cmap_thresh=10.0):
+        # identical to original for loading contact maps and sequences
         if filename.endswith('.pdb'):
             D, seq = load_predicted_PDB(filename)
             A = np.double(D < cmap_thresh)
@@ -81,167 +64,123 @@ class Predictor(object):
             A = np.double(D < cmap_thresh)
             seq = str(cmap['seqres'])
         elif filename.endswith('.pdb.gz'):
-            rnd_fn = "".join([secrets.token_hex(10), '.pdb'])
-            with gzip.open(filename, 'rb') as f, open(rnd_fn, 'w') as out:
+            rnd = secrets.token_hex(10) + '.pdb'
+            with gzip.open(filename, 'rb') as f, open(rnd, 'w') as out:
                 out.write(f.read().decode())
-            D, seq = load_predicted_PDB(rnd_fn)
+            D, seq = load_predicted_PDB(rnd)
             A = np.double(D < cmap_thresh)
-            os.remove(rnd_fn)
+            os.remove(rnd)
         else:
-            raise ValueError("File must be given in *.npz or *.pdb format.")
-        # ##
+            raise ValueError("File must be *.npz or *.pdb[.gz] format.")
         S = seq2onehot(seq)
-        S = S.reshape(1, *S.shape)
-        A = A.reshape(1, *A.shape)
-
         return A, S, seq
 
-    def predict(self, test_prot, cmap_thresh=10.0, chain='query_prot'):
-        print ("### Computing predictions on a single protein...")
-        self.Y_hat = np.zeros((1, len(self.goterms)), dtype=float)
-        self.goidx2chains = {}
-        self.prot2goterms = {}
-        self.data = {}
-        self.test_prot_list = [chain]
+    def _run_onnx(self, inputs: dict) -> np.ndarray:
+        outputs = self.session.run(self.output_names, inputs)
+        out = outputs[0] if len(outputs) == 1 else outputs
+        return out
+
+    def predict(self, path: str, cmap_thresh: float = 10.0, chain='query'):
+        """
+        Predict a single protein from a PDB or npz file.
+        """
+        A, S, seq = self._load_cmap(path, cmap_thresh)
+        # reshape batch dimension
         if self.gcn:
-            A, S, seqres = self._load_cmap(test_prot, cmap_thresh=cmap_thresh)
-
-            y = self.model([A, S], training=False).numpy()[:, :, 0].reshape(-1)
-            self.Y_hat[0] = y
-            self.prot2goterms[chain] = []
-            self.data[chain] = [[A, S], seqres]
-            go_idx = np.where((y >= self.thresh) == True)[0]
-            for idx in go_idx:
-                if idx not in self.goidx2chains:
-                    self.goidx2chains[idx] = set()
-                self.goidx2chains[idx].add(chain)
-                self.prot2goterms[chain].append((self.goterms[idx], self.gonames[idx], float(y[idx])))
+            inp = {
+                self.input_names[0]: A.astype(np.float32).reshape(1, *A.shape),
+                self.input_names[1]: S.astype(np.float32).reshape(1, *S.shape)
+            }
         else:
-            S = seq2onehot(str(test_prot))
-            S = S.reshape(1, *S.shape)
-            y = self.model(S, training=False).numpy()[:, :, 0].reshape(-1)
-            self.Y_hat[0] = y
-            self.prot2goterms[chain] = []
-            self.data[chain] = [[S], test_prot]
-            go_idx = np.where((y >= self.thresh) == True)[0]
-            for idx in go_idx:
-                if idx not in self.goidx2chains:
-                    self.goidx2chains[idx] = set()
-                self.goidx2chains[idx].add(chain)
-                self.prot2goterms[chain].append((self.goterms[idx], self.gonames[idx], float(y[idx])))
+            inp = {self.input_names[0]: S.astype(np.float32).reshape(1, *S.shape)}
+        pred = self._run_onnx(inp)
+        y = pred[:, :, 0].reshape(-1) if pred.ndim==3 else pred.reshape(-1)
+        # collect terms
+        go_idx = np.where(y >= self.thresh)[0]
+        results = [(self.goterms[i], self.gonames[i], float(y[i])) for i in go_idx]
+        return results
 
-    def predict_from_PDB_dir(self, dir_name, cmap_thresh=10.0):
-        print ("### Computing predictions from directory with PDB files...")
-        pdb_fn_list = glob.glob(dir_name + '/*.pdb*')
-        self.chain2path = {pdb_fn.split('/')[-1].split('.')[0]: pdb_fn for pdb_fn in pdb_fn_list}
-        self.test_prot_list = list(self.chain2path.keys())
-        self.Y_hat = np.zeros((len(self.test_prot_list), len(self.goterms)), dtype=float)
-        self.goidx2chains = {}
+    def predict_from_PDB_dir(self, dir_name: str, cmap_thresh: float = 10.0):
+        """
+        Compute predictions for all PDB files in a directory.
+        """
+        pdbs = glob.glob(os.path.join(dir_name, '*.pdb*'))
+        chains = [os.path.splitext(os.path.basename(p))[0] for p in pdbs]
+        self.chain2path = dict(zip(chains, pdbs))
+        self.Y_hat = np.zeros((len(chains), len(self.goterms)), dtype=float)
         self.prot2goterms = {}
-        self.data = {}
-        for i, chain in enumerate(self.test_prot_list):
-            A, S, seqres = self._load_cmap(self.chain2path[chain], cmap_thresh=cmap_thresh)
-            y = self.model([A, S], training=False).numpy()[:, :, 0].reshape(-1)
-            self.Y_hat[i] = y
-            self.prot2goterms[chain] = []
-            self.data[chain] = [[A, S], seqres]
-            go_idx = np.where((y >= self.thresh) == True)[0]
-            for idx in go_idx:
-                if idx not in self.goidx2chains:
-                    self.goidx2chains[idx] = set()
-                self.goidx2chains[idx].add(chain)
-                self.prot2goterms[chain].append((self.goterms[idx], self.gonames[idx], float(y[idx])))
+        for i, c in enumerate(chains):
+            res = self.predict(self.chain2path[c], cmap_thresh, chain=c)
+            self.prot2goterms[c] = res
+            for term, _, score in res:
+                idx = np.where(self.goterms == term)[0][0]
+                self.Y_hat[i, idx] = score
+        return self.Y_hat
 
-    def predict_from_catalogue(self, catalogue_fn, cmap_thresh=10.0):
-        print ("### Computing predictions from catalogue...")
+    def predict_from_catalogue(self, catalogue_fn: str, cmap_thresh: float = 10.0):
+        """
+        Compute predictions from a catalogue mapping chains to files.
+        """
         self.chain2path = load_catalogue(catalogue_fn)
-        self.test_prot_list = list(self.chain2path.keys())
-        self.Y_hat = np.zeros((len(self.test_prot_list), len(self.goterms)), dtype=float)
-        self.goidx2chains = {}
+        chains = list(self.chain2path.keys())
+        self.Y_hat = np.zeros((len(chains), len(self.goterms)), dtype=float)
         self.prot2goterms = {}
-        self.data = {}
-        for i, chain in enumerate(self.test_prot_list):
-            A, S, seqres = self._load_cmap(self.chain2path[chain], cmap_thresh=cmap_thresh)
-            y = self.model([A, S], training=False).numpy()[:, :, 0].reshape(-1)
-            self.Y_hat[i] = y
-            self.prot2goterms[chain] = []
-            self.data[chain] = [[A, S], seqres]
-            go_idx = np.where((y >= self.thresh) == True)[0]
-            for idx in go_idx:
-                if idx not in self.goidx2chains:
-                    self.goidx2chains[idx] = set()
-                self.goidx2chains[idx].add(chain)
-                self.prot2goterms[chain].append((self.goterms[idx], self.gonames[idx], float(y[idx])))
+        for i, c in enumerate(chains):
+            res = self.predict(self.chain2path[c], cmap_thresh, chain=c)
+            self.prot2goterms[c] = res
+            for term, _, score in res:
+                idx = np.where(self.goterms == term)[0][0]
+                self.Y_hat[i, idx] = score
+        return self.Y_hat
 
-    def predict_from_fasta(self, fasta_fn):
-        print ("### Computing predictions from fasta...")
-        self.test_prot_list, sequences = load_FASTA(fasta_fn)
-        self.Y_hat = np.zeros((len(self.test_prot_list), len(self.goterms)), dtype=float)
-        self.goidx2chains = {}
+    def predict_from_fasta(self, fasta_fn: str):
+        """
+        Compute predictions for sequences in a FASTA file (CNN only).
+        """
+        chains, seqs = load_FASTA(fasta_fn)
+        self.Y_hat = np.zeros((len(chains), len(self.goterms)), dtype=float)
         self.prot2goterms = {}
-        self.data = {}
-
-        for i, chain in enumerate(self.test_prot_list):
-            S = seq2onehot(str(sequences[i]))
-            S = S.reshape(1, *S.shape)
-            y = self.model(S, training=False).numpy()[:, :, 0].reshape(-1)
+        for i, (c, s) in enumerate(zip(chains, seqs)):
+            S = seq2onehot(str(s))
+            inp = {self.input_names[0]: S.astype(np.float32).reshape(1, *S.shape)}
+            pred = self._run_onnx(inp)
+            y = pred.reshape(-1) if pred.ndim==2 else pred[:, :, 0].reshape(-1)
+            go_idx = np.where(y >= self.thresh)[0]
+            res = [(self.goterms[j], self.gonames[j], float(y[j])) for j in go_idx]
+            self.prot2goterms[c] = res
             self.Y_hat[i] = y
-            self.prot2goterms[chain] = []
-            self.data[chain] = [[S], str(sequences[i])]
-            go_idx = np.where((y >= self.thresh) == True)[0]
-            for idx in go_idx:
-                if idx not in self.goidx2chains:
-                    self.goidx2chains[idx] = set()
-                self.goidx2chains[idx].add(chain)
-                self.prot2goterms[chain].append((self.goterms[idx], self.gonames[idx], float(y[idx])))
+        return self.Y_hat
 
-    def save_predictions(self, output_fn):
-        print ("### Saving predictions to *.json file...")
-        # pickle.dump({'pdb_chains': self.test_prot_list, 'Y_hat': self.Y_hat, 'goterms': self.goterms, 'gonames': self.gonames}, open(output_fn, 'wb'))
+    def export_csv(self, output_fn: str, verbose: bool = False):
+        """
+        Export predictions to CSV.
+        """
+        with open(output_fn, 'w', newline='') as csvFile:
+            writer = csv.writer(csvFile)
+            writer.writerow(['Protein', 'GO_term/EC', 'Score', 'Name'])
+            for prot, res in self.prot2goterms.items():
+                for term, name, score in sorted(res, key=lambda x: x[2], reverse=True):
+                    writer.writerow([prot, term, f"{score:.5f}", name])
+        if verbose:
+            for prot, res in self.prot2goterms.items():
+                for term, name, score in sorted(res, key=lambda x: x[2], reverse=True):
+                    print(prot, term, f"{score:.5f}", name)
+
+    def save_predictions(self, output_fn: str):
+        """
+        Save predictions as JSON.
+        """
+        out = {
+            'chains': list(self.prot2goterms.keys()),
+            'goterms': self.goterms.tolist(),
+            'gonames': self.gonames.tolist(),
+            'Y_hat': self.Y_hat.tolist()
+        }
         with open(output_fn, 'w') as fw:
-            out_data = {'pdb_chains': self.test_prot_list,
-                        'Y_hat': self.Y_hat.tolist(),
-                        'goterms': self.goterms.tolist(),
-                        'gonames': self.gonames.tolist()}
-            json.dump(out_data, fw, indent=1)
+            json.dump(out, fw, indent=1)
 
-    def export_csv(self, output_fn, verbose):
-        with open(output_fn, 'w') as csvFile:
-            writer = csv.writer(csvFile, delimiter=',', quotechar='"')
-            writer.writerow(['### Predictions made by DeepFRI.'])
-            writer.writerow(['Protein', 'GO_term/EC_number', 'Score', 'GO_term/EC_number name'])
-            if verbose:
-                print ('Protein', 'GO-term/EC-number', 'Score', 'GO-term/EC-number name')
-            for prot in self.prot2goterms:
-                sorted_rows = sorted(self.prot2goterms[prot], key=lambda x: x[2], reverse=True)
-                for row in sorted_rows:
-                    if verbose:
-                        print (prot, row[0], '{:.5f}'.format(row[2]), row[1])
-                    writer.writerow([prot, row[0], '{:.5f}'.format(row[2]), row[1]])
-        csvFile.close()
+    def compute_GradCAM(self, *args, **kwargs):
+        raise NotImplementedError("GradCAM is not supported for ONNX models.")
 
-    def compute_GradCAM(self, layer_name='GCNN_concatenate', use_guided_grads=False):
-        print ("### Computing GradCAM for each function of every predicted protein...")
-        gradcam = GradCAM(self.model, layer_name=layer_name)
-
-        self.pdb2cam = {}
-        for go_indx in self.goidx2chains:
-            pred_chains = list(self.goidx2chains[go_indx])
-            print ("### Computing gradCAM for ", self.gonames[go_indx], '... [# proteins=', len(pred_chains), ']')
-            for chain in pred_chains:
-                if chain not in self.pdb2cam:
-                    self.pdb2cam[chain] = {}
-                    self.pdb2cam[chain]['GO_ids'] = []
-                    self.pdb2cam[chain]['GO_names'] = []
-                    self.pdb2cam[chain]['sequence'] = None
-                    self.pdb2cam[chain]['saliency_maps'] = []
-                self.pdb2cam[chain]['GO_ids'].append(self.goterms[go_indx])
-                self.pdb2cam[chain]['GO_names'].append(self.gonames[go_indx])
-                self.pdb2cam[chain]['sequence'] = self.data[chain][1]
-                self.pdb2cam[chain]['saliency_maps'].append(gradcam.heatmap(self.data[chain][0], go_indx, use_guided_grads=use_guided_grads).tolist())
-
-    def save_GradCAM(self, output_fn):
-        print ("### Saving CAMs to *.json file...")
-        # pickle.dump(self.pdb2cam, open(output_fn, 'wb'))
-        with open(output_fn, 'w') as fw:
-            json.dump(self.pdb2cam, fw, indent=1)
+    def save_GradCAM(self, *args, **kwargs):
+        raise NotImplementedError("GradCAM is not supported for ONNX models.")
